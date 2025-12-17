@@ -1,0 +1,259 @@
+// Script to receive sensor data from ESP32 and log it to Google Sheets
+function doGet(e) {
+  return handleResponse(e);
+}
+
+function doPost(e) {
+  return handleResponse(e);
+}
+
+function handleResponse(e) {
+  // Prevent simultaneous writes
+  var lock = LockService.getScriptLock();
+  lock.tryLock(10000); // Wait up to 10 seconds
+
+  try {
+    var sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
+
+    // Parse the incoming JSON payload
+    var payload;
+    if (e.postData && e.postData.contents) {
+      payload = JSON.parse(e.postData.contents);
+    } else if (e.parameter) {
+      payload = e.parameter;
+    } else {
+      return ContentService.createTextOutput(JSON.stringify({
+        'status': 'error',
+        'message': 'No data received'
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    // Create a new row with timestamp and all sensor readings
+    var timestamp = new Date();
+    var data = [
+      timestamp,
+      payload.temperature !== undefined ? parseFloat(payload.temperature) : '',
+      payload.humidity !== undefined ? parseFloat(payload.humidity) : '',
+      payload.pressure !== undefined ? parseFloat(payload.pressure) : '',
+      payload.distance !== undefined ? parseFloat(payload.distance) : ''
+    ];
+
+    // Append row to sheet
+    sheet.appendRow(data);
+
+    // Return success response
+    return ContentService.createTextOutput(JSON.stringify({
+      'status': 'success',
+      'timestamp': timestamp.toString(),
+      'data': data
+    })).setMimeType(ContentService.MimeType.JSON);
+
+  } catch (error) {
+    // Handle errors
+    return ContentService.createTextOutput(JSON.stringify({
+      'status': 'error',
+      'message': error.toString()
+    })).setMimeType(ContentService.MimeType.JSON);
+
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// Add menu for sheet actions
+function onOpen() {
+  var ui = SpreadsheetApp.getUi();
+  ui.createMenu('Sensor Data')
+    .addItem('Generate Forecasts', 'generateForecasts')
+    .addItem('Clear All Data', 'clearData')
+    .addToUi();
+}
+
+
+// Function to clear all data except headers
+function clearData() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var forecastSheet = ss.getSheetByName("Forecasts");
+  var lastRow = forecastSheet.getLastRow();
+  if (lastRow > 1) {
+    sheet.deleteRows(2, lastRow - 1);
+  }
+  SpreadsheetApp.getUi().alert('All sensor data has been cleared!');
+}
+
+// ------------------------------
+// FORECASTING FUNCTIONS
+// ------------------------------
+
+// Main function called from menu
+function generateForecasts() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const dataSheet = ss.getSheetByName("SensorData");
+  let forecastSheet = ss.getSheetByName("Forecasts");
+
+  if (!forecastSheet) {
+    forecastSheet = ss.insertSheet("Forecasts");
+    forecastSheet.appendRow([
+      "Timestamp",
+      "Temp", "Temp Upper", "Temp Lower",
+      "Hum", "Hum Upper", "Hum Lower",
+      "Pres", "Pres Upper", "Pres Lower",
+      "Dist", "Dist Upper", "Dist Lower"
+    ]);
+  }
+
+  const lastRow = dataSheet.getLastRow();
+  if (lastRow < 3) {
+    SpreadsheetApp.getUi().alert("Not enough data to generate forecast.");
+    return;
+  }
+
+  // Read all historical data
+  const dataRange = dataSheet.getRange(2, 1, lastRow - 1, dataSheet.getLastColumn()).getValues();
+  const timestamps = dataRange.map(row => row[0]);
+  const temperature = dataRange.map(row => parseFloat(row[1]));
+  const humidity = dataRange.map(row => parseFloat(row[2]));
+  const pressure = dataRange.map(row => parseFloat(row[4]));
+  const distance = dataRange.map(row => parseFloat(row[5]));
+  const lastTimestamp = timestamps[timestamps.length - 1];
+
+  // Forecast parameters
+  const forecastPoints = 48;  // 48 points = 30-minute intervals for 24 hours
+  const intervalMinutes = 30;
+  const alpha = 0.3;          // EMA smoothing factor
+  const z = 1.96;             // 95% confidence
+
+  // EMA function
+  function computeEMA(values, alpha) {
+    let ema = values[0];
+    for (let i = 1; i < values.length; i++) {
+      ema = alpha * values[i] + (1 - alpha) * ema;
+    }
+    return ema;
+  }
+
+  // Linear Regression function
+  function linearRegression(values) {
+    const n = values.length;
+    const sumX = values.reduce((acc, _, i) => acc + i, 0);
+    const sumY = values.reduce((acc, v) => acc + v, 0);
+    const sumXY = values.reduce((acc, v, i) => acc + i * v, 0);
+    const sumXX = values.reduce((acc, _, i) => acc + i * i, 0);
+    const denom = n * sumXX - sumX * sumX;
+    const slope = denom === 0 ? 0 : (n * sumXY - sumX * sumY) / denom;
+    const intercept = (sumY - slope * sumX) / n;
+    return { slope, intercept };
+  }
+
+  // Standard deviation function
+  function standardDeviation(values) {
+    const mean = values.reduce((a, b) => a + b, 0) / values.length;
+    const variance = values.reduce((acc, v) => acc + Math.pow(v - mean, 2), 0) / values.length;
+    return Math.sqrt(variance);
+  }
+
+  // Compute EMA, regression, and standard deviation for each sensor
+  const emaTemp = computeEMA(temperature, alpha);
+  const emaHum = computeEMA(humidity, alpha);
+  const emaPres = computeEMA(pressure, alpha);
+  const emaDist = computeEMA(distance, alpha);
+
+  const lrTemp = linearRegression(temperature);
+  const lrHum = linearRegression(humidity);
+  const lrPres = linearRegression(pressure);
+  const lrDist = linearRegression(distance);
+
+  const stdTemp = standardDeviation(temperature);
+  const stdHum = standardDeviation(humidity);
+  const stdPres = standardDeviation(pressure);
+  const stdDist = standardDeviation(distance);
+
+  // Clear old forecast data
+  const lastForecastRow = forecastSheet.getLastRow();
+  if (lastForecastRow > 1) {
+    forecastSheet.deleteRows(2, lastForecastRow - 1);
+  }
+
+  // Generate forecasts with confidence intervals
+  for (let i = 1; i <= forecastPoints; i++) {
+    const futureTime = new Date(lastTimestamp.getTime() + i * intervalMinutes * 60 * 1000);
+
+    const tempForecast = emaTemp + lrTemp.slope * i;
+    const humForecast = emaHum + lrHum.slope * i;
+    const presForecast = emaPres + lrPres.slope * i;
+    const distForecast = emaDist + lrDist.slope * i;
+
+    forecastSheet.appendRow([
+      futureTime,
+      tempForecast, tempForecast + z * stdTemp, tempForecast - z * stdTemp,
+      humForecast, humForecast + z * stdHum, humForecast - z * stdHum,
+      presForecast, presForecast + z * stdPres, presForecast - z * stdPres,
+      distForecast, distForecast + z * stdDist, distForecast - z * stdDist
+    ]);
+  }
+
+  SpreadsheetApp.getUi().alert("Forecasts generated with 95% confidence intervals.");
+}
+
+
+
+// ----- Forecast Algorithm: EMA + Linear Regression -----
+function calculateForecasts(timestamps, values) {
+  var alpha = 0.2;
+  var ema = computeEMA(values, alpha);
+
+  // Use last 30 smoothed points for regression
+  var window = ema.slice(-30);
+  var reg = linearRegression(window);
+
+  var forecasts = [];
+  var lastTime = new Date(timestamps[timestamps.length - 1]);
+
+  // Predict for next 24 hours, every 30 minutes
+  for (var i = 1; i <= 48; i++) {
+    var nextTime = new Date(lastTime.getTime() + i * 60 * 60 * 1000);
+    var nextIndex = window.length + i;
+
+    var predicted = reg.a * nextIndex + reg.b;
+
+    forecasts.push({
+      timestamp: nextTime,
+      value: predicted,
+      upper: predicted * 1.1,
+      lower: predicted * 0.9
+    });
+  }
+
+  return forecasts;
+}
+
+
+// ----- EMA function -----
+function computeEMA(values, alpha) {
+  var ema = [];
+  ema[0] = values[0];
+  for (var i = 1; i < values.length; i++) {
+    ema[i] = alpha * values[i] + (1 - alpha) * ema[i - 1];
+  }
+  return ema;
+}
+
+
+// ----- Linear Regression -----
+function linearRegression(values) {
+  var n = values.length;
+  var sumX = 0, sumY = 0, sumXY = 0, sumXX = 0;
+
+  for (var i = 0; i < n; i++) {
+    sumX += i;
+    sumY += values[i];
+    sumXY += i * values[i];
+    sumXX += i * i;
+  }
+
+  var denom = n * sumXX - sumX * sumX;
+  var a = denom === 0 ? 0 : (n * sumXY - sumX * sumY) / denom;
+  var b = (sumY - a * sumX) / n;
+
+  return { a: a, b: b };
+}
